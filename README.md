@@ -1,27 +1,31 @@
-# Expense Splitter 
+# Expense Splitter (IITR Hostel Edition)
 
-A full-stack web app for splitting shared expenses in IIT-R hostel life—a clean, practical Splitwise made for your room, mess table, trip, or club event. Users can create groups, log expenses with equal, exact amount, or percentage splits, track live balances of who owes whom, and get a Settle-Up plan that minimizes the total number of payments needed.
+**Contributor:** Jaswanth Sai (`@jaswanthsai242`)  
+**Program:** Tinkering Lab Winter Projects 2026 — Software Vertical
 
+## Overview
+A mobile-friendly, ledger-backed web app for splitting shared expenses across hostel rooms, mess outings, trips, and club events. Users can form groups, add expenses with Equal, Exact, or Percentage splits, track live zero-drift balances, and settle debts with a minimized transfer plan.
 
-## Tech Stack
-- **Frontend:** React (JavaScript)
-- **Backend:** Node.js, Express
-- **Database:** MySQL
-- Or any other techstack that you may be comfortable with
+## Planned Tech Stack
+- **Backend:** Python, FastAPI, SQLAlchemy 2.0, Alembic, Pydantic v2
+- **Auth:** Custom Argon2id password hashing (`pwdlib`) + HS256 JWT (`PyJWT`) with strict group-membership checks
+- **Database:** PostgreSQL (Neon) in production; SQLite for local development and automated tests
+- **Frontend:** React, Vite, TypeScript, Tailwind CSS
+- **Deployment:** Render (backend API) + Vercel (frontend) + Neon (PostgreSQL)
 
-## 4-Week Roadmap (Learn + Build)
-- **Week 1 — Web & Database Basics:** Learn the stack, design the 4 core tables (`users`, `groups`, `expenses`, `splits`), and build basic login/signup + creating a group saved to the database.
-- **Week 2 — Expense Tracking (Core MVP):** Build the "Add Expense" form supporting Equal, Exact, and Percentage splits (storing amounts in integer paise to avoid rounding errors), plus group expense history and edit/delete.
-- **Week 3 — Settle-Up Plan & UI:** Implement the Settle-Up logic that reduces group debts into the fewest possible transfers, add a "Record Settlement" button, and build a clean, mobile-friendly UI.
-- **Week 4 — Testing, Stretch & Demo:** Test with 3–4 friends on real hostel/trip bills, fix edge cases, deploy live, and record a 2-minute demo video. *(Optional stretch: UPI payment links or CSV export.)*
+## Key Design Decisions
+- **Integer Money Math (Zero Floating-Point Drift):** Store all currency amounts as integer paise (`BIGINT`) and percentage splits in integer basis points (`10000 = 100.00%`) using the Largest Remainder Method for leftover paise.
+- **Ledger-Derived Balances:** Compute net balances directly from `expenses`, `expense_splits`, and `settlements` rather than storing a mutable balance column, preserving `SUM(net_balance) == 0`.
+- **Debt Simplification (`O(N log N)`):** Use two `heapq` max-heaps (creditors and debtors) to iteratively settle balances in at most `N - 1` transfers.
+- **Real-World Group Governance:** Support consent-based email invites, rotatable group join codes with admin approval, Owner / Co-Admin roles, zero-balance leave guards, and a group activity history log.
 
-## How to Get Started & Contribute
-1. **Fork** this repository to your own GitHub account.
-2. Open an **initial Pull Request (PR) against `main`** containing just a `README.md` (with your brief plan/proposed approach—it doesn't need to be final yet).
-3. Once your initial PR is submitted, a separate branch named after your **GitHub username** will be created in this repository, and your PR will be redirected to that branch.
-4. For all subsequent work, submit PRs targeting **your own branch** (not `main`) with small, clear commits.
+## Planned Database Tables
+- Core ledger: `users`, `groups`, `group_members`, `expenses`, `expense_splits`, `settlements`
+- Access & activity: `group_invites`, `group_join_requests`, `group_activities`
 
-## Deliverables
-- Deployed web app with user accounts, groups, and equal/exact/percentage splits
-- Working Settle-Up flow that minimizes payments and records settlements
-- Clean GitHub repository with `README.md`, short project notes (tools used, what broke, what you learned), and a 2-minute demo video
+## Implementation Roadmap
+1. **Backend Core & Auth:** Project setup, SQLAlchemy models, Alembic migrations, JWT registration/login, and group creation.
+2. **Financial Engines & Unit Tests:** Pure Python split engine (equal, exact, percentage) and heap-based debt simplification verified with `pytest`.
+3. **Ledger & Governance APIs:** Atomic expense CRUD, live balances, settlements, consent-based invites, join codes, RBAC, leave-group rules, activity history, and CSV export.
+4. **Frontend UI:** Responsive React + TypeScript interface with Dashboard net balances, modular Group Detail tabs, UPI payment links + scannable UPI QR codes, and CSV export.
+5. **Testing, Deployment & Demo:** End-to-end backend/frontend tests, live deployment (Neon + Render + Vercel), hostel testing with friends, project notes, and a 2-minute demo video.
