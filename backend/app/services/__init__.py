@@ -1,3 +1,8 @@
+from app.services.debt_simplification import (
+    DebtSimplificationError,
+    SimplifiedTransfer,
+    simplify_debts,
+)
 from app.services.splits import (
     SplitShare,
     SplitValidationError,
@@ -7,6 +12,9 @@ from app.services.splits import (
 )
 
 __all__ = [
+    "DebtSimplificationError",
+    "SimplifiedTransfer",
+    "simplify_debts",
     "SplitShare",
     "SplitValidationError",
     "calculate_equal_splits",
