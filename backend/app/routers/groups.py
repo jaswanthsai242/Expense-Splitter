@@ -1,13 +1,14 @@
 from datetime import datetime, timezone
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
 from app.auth.dependencies import (
     get_current_user,
+    require_group_admin,
     require_group_member,
 )
 from app.database import get_db
@@ -25,9 +26,11 @@ from app.schemas.group import (
     GroupCreateRequest,
     GroupDetailResponse,
     GroupJoinRequestResponse,
+    GroupLookupResponse,
     GroupMemberResponse,
     GroupPendingInviteResponse,
     GroupSummaryResponse,
+    JoinRequestCreateRequest,
 )
 from app.services.ledger import (
     get_user_net_balances_by_group,
@@ -227,6 +230,155 @@ def build_group_detail(
     )
 
 
+@router.get("/lookup", response_model=GroupLookupResponse)
+def lookup_group_by_code(
+    code: str = Query(min_length=4, max_length=16),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupLookupResponse:
+    """Look up minimal safe metadata for a group using its exact permanent join code."""
+    normalized_code = code.strip().upper()
+    group = db.scalar(select(Group).where(Group.join_code == normalized_code))
+    if group is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No group found with that code",
+        )
+
+    member_count = int(
+        db.scalar(
+            select(func.count(GroupMember.user_id)).where(GroupMember.group_id == group.id)
+        )
+        or 0
+    )
+    already_member = (
+        db.scalar(
+            select(GroupMember).where(
+                GroupMember.group_id == group.id,
+                GroupMember.user_id == current_user.id,
+            )
+        )
+        is not None
+    )
+    has_pending_request = (
+        db.scalar(
+            select(GroupJoinRequest).where(
+                GroupJoinRequest.group_id == group.id,
+                GroupJoinRequest.requester_id == current_user.id,
+                GroupJoinRequest.status == "pending",
+            )
+        )
+        is not None
+    )
+    has_pending_invite = (
+        db.scalar(
+            select(GroupInvite).where(
+                GroupInvite.group_id == group.id,
+                GroupInvite.invitee_id == current_user.id,
+                GroupInvite.status == "pending",
+            )
+        )
+        is not None
+    )
+
+    return GroupLookupResponse(
+        group_id=group.id,
+        name=group.name,
+        description=group.description,
+        member_count=member_count,
+        already_member=already_member,
+        has_pending_request=has_pending_request,
+        has_pending_invite=has_pending_invite,
+    )
+
+
+@router.post(
+    "/join-requests",
+    response_model=GroupJoinRequestResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def submit_join_request(
+    payload: JoinRequestCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupJoinRequestResponse:
+    """Send a join request to a group using its permanent code (requires admin approval)."""
+    group = db.scalar(select(Group).where(Group.join_code == payload.join_code))
+    if group is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No group found with that code",
+        )
+
+    lock_group_for_update(db, group.id)
+
+    already_member = db.scalar(
+        select(GroupMember).where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == current_user.id,
+        )
+    )
+    if already_member is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You are already a member of this group",
+        )
+
+    existing_request = db.scalar(
+        select(GroupJoinRequest).where(
+            GroupJoinRequest.group_id == group.id,
+            GroupJoinRequest.requester_id == current_user.id,
+            GroupJoinRequest.status == "pending",
+        )
+    )
+    if existing_request is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already have a pending join request for this group",
+        )
+
+    existing_invite = db.scalar(
+        select(GroupInvite).where(
+            GroupInvite.group_id == group.id,
+            GroupInvite.invitee_id == current_user.id,
+            GroupInvite.status == "pending",
+        )
+    )
+    if existing_invite is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already have a pending invitation to this group—accept it from your dashboard",
+        )
+
+    join_req = GroupJoinRequest(
+        group_id=group.id,
+        requester_id=current_user.id,
+        status="pending",
+        message=payload.message,
+    )
+    db.add(join_req)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already have a pending join request for this group",
+        ) from exc
+    db.refresh(join_req)
+
+    return GroupJoinRequestResponse(
+        id=join_req.id,
+        group_id=join_req.group_id,
+        requester_id=current_user.id,
+        requester_name=current_user.name,
+        requester_email=current_user.email,
+        message=join_req.message,
+        status=join_req.status,
+        created_at=join_req.created_at,
+    )
+
+
 @router.post("", response_model=GroupDetailResponse, status_code=status.HTTP_201_CREATED)
 def create_group(
     payload: GroupCreateRequest,
@@ -334,3 +486,25 @@ def get_group_detail(
 ) -> GroupDetailResponse:
     """Return group metadata, active members, and admin-only pending requests/invites."""
     return build_group_detail(db, group, current_user.id)
+
+
+@router.post("/{group_id}/join-code/regenerate")
+def regenerate_group_join_code(
+    group: Group = Depends(require_group_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Rotate the group's join code (owner or co-admin only)."""
+    for _ in range(10):
+        group.join_code = _generate_unique_join_code(db)
+        db.add(group)
+        try:
+            db.commit()
+            db.refresh(group)
+            return {"join_code": group.join_code}
+        except IntegrityError:
+            db.rollback()
+            group = db.get(Group, group.id) or group
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Could not generate a unique group code",
+    )
