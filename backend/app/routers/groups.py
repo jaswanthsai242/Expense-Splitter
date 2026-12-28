@@ -10,6 +10,7 @@ from app.auth.dependencies import (
     get_current_user,
     require_group_admin,
     require_group_member,
+    require_group_owner,
 )
 from app.database import get_db
 from app.models.group import (
@@ -28,11 +29,14 @@ from app.schemas.group import (
     GroupJoinRequestResponse,
     GroupLookupResponse,
     GroupMemberResponse,
+    GroupMemberRoleUpdateRequest,
     GroupPendingInviteResponse,
     GroupSummaryResponse,
     JoinRequestCreateRequest,
+    TransferOwnershipRequest,
 )
 from app.services.ledger import (
+    compute_group_balances,
     get_user_net_balances_by_group,
     lock_group_for_update,
     record_group_activity,
@@ -508,3 +512,193 @@ def regenerate_group_join_code(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="Could not generate a unique group code",
     )
+
+
+@router.patch("/{group_id}/members/{target_user_id}/role", response_model=GroupMemberResponse)
+def update_member_role(
+    target_user_id: uuid.UUID,
+    payload: GroupMemberRoleUpdateRequest,
+    group: Group = Depends(require_group_owner),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupMemberResponse:
+    """Assign or remove the single Co-Admin role (strictly group creator only)."""
+    if target_user_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Group creator cannot change their own owner role",
+        )
+
+    _require_locked_membership(
+        db,
+        group.id,
+        current_user.id,
+        allowed_roles=("owner",),
+        forbidden_detail="Only the group creator can manage co-admin roles",
+    )
+    target_membership = db.scalar(
+        select(GroupMember)
+        .where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == target_user_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if target_membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User is not a member of this group",
+        )
+
+    if payload.role == "co_admin":
+        existing_co_admin = db.scalar(
+            select(GroupMember).where(
+                GroupMember.group_id == group.id,
+                GroupMember.role == "co_admin",
+                GroupMember.user_id != target_user_id,
+            )
+        )
+        if existing_co_admin is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This group already has 1 Co-Admin (maximum 2 admins including creator). Remove the existing Co-Admin first.",
+            )
+
+    target_user = db.get(User, target_user_id)
+    assert target_user is not None
+
+    if target_membership.role != payload.role:
+        role_msg = (
+            f"{current_user.name} promoted {target_user.name} to Co-Admin"
+            if payload.role == "co_admin"
+            else f"{current_user.name} removed Co-Admin role from {target_user.name}"
+        )
+        record_group_activity(
+            db,
+            group_id=group.id,
+            actor_id=current_user.id,
+            event_type="role_changed",
+            message=role_msg,
+        )
+
+    target_membership.role = payload.role
+    db.add(target_membership)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This group already has 1 Co-Admin (maximum 2 admins including creator). Remove the existing Co-Admin first.",
+        ) from exc
+    db.refresh(target_membership)
+
+    return GroupMemberResponse(
+        user_id=target_user.id,
+        name=target_user.name,
+        email=target_user.email,
+        upi_id=target_user.upi_id,
+        role=target_membership.role,  # type: ignore[arg-type]
+        joined_at=target_membership.joined_at,
+    )
+
+
+@router.post("/{group_id}/transfer-ownership", response_model=GroupDetailResponse)
+def transfer_group_ownership(
+    payload: TransferOwnershipRequest,
+    group: Group = Depends(require_group_owner),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupDetailResponse:
+    """Transfer the Owner role to another current group member (strictly owner only)."""
+    if payload.new_owner_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You are already the owner of this group",
+        )
+
+    current_membership = _require_locked_membership(
+        db,
+        group.id,
+        current_user.id,
+        allowed_roles=("owner",),
+        forbidden_detail="Only the group owner can transfer ownership",
+    )
+    target_membership = db.scalar(
+        select(GroupMember)
+        .where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == payload.new_owner_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if target_membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Selected user is not a member of this group",
+        )
+
+    target_user = db.get(User, payload.new_owner_id)
+    current_membership.role = "member"
+    target_membership.role = "owner"
+    db.add(current_membership)
+    db.add(target_membership)
+    if target_user is not None:
+        record_group_activity(
+            db,
+            group_id=group.id,
+            actor_id=current_user.id,
+            event_type="ownership_transferred",
+            message=f"{current_user.name} transferred ownership to {target_user.name}",
+        )
+    db.commit()
+    return build_group_detail(db, group, current_user.id)
+
+
+@router.post("/{group_id}/leave")
+def leave_group(
+    group: Group = Depends(require_group_member),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Leave a group after verifying net balance is zero and ownership rules are met."""
+    lock_group_for_update(db, group.id)
+    summary = compute_group_balances(db, group.id)
+    my_balance = next(
+        (b.net_balance_paise for b in summary.balances if b.user_id == current_user.id),
+        0,
+    )
+    if my_balance != 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Settle your group balance to ₹0.00 before leaving this group",
+        )
+
+    memberships = db.scalars(
+        select(GroupMember).where(GroupMember.group_id == group.id)
+    ).all()
+    my_membership = next((m for m in memberships if m.user_id == current_user.id), None)
+    if my_membership is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
+
+    if len(memberships) == 1:
+        db.delete(group)
+        db.commit()
+        return {"status": "group_deleted"}
+
+    if my_membership.role == "owner":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Transfer group ownership to another member before leaving",
+        )
+
+    record_group_activity(
+        db,
+        group_id=group.id,
+        actor_id=current_user.id,
+        event_type="member_left",
+        message=f"{current_user.name} left the group",
+    )
+    db.delete(my_membership)
+    db.commit()
+    return {"status": "left"}
