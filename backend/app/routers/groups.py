@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
@@ -24,8 +24,10 @@ from app.models.group import (
 )
 from app.models.user import User
 from app.schemas.group import (
+    GroupActivityResponse,
     GroupCreateRequest,
     GroupDetailResponse,
+    GroupInviteCreateRequest,
     GroupJoinRequestResponse,
     GroupLookupResponse,
     GroupMemberResponse,
@@ -702,3 +704,332 @@ def leave_group(
     db.delete(my_membership)
     db.commit()
     return {"status": "left"}
+
+
+@router.post(
+    "/{group_id}/invites",
+    response_model=GroupPendingInviteResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def send_group_invite(
+    payload: GroupInviteCreateRequest,
+    group: Group = Depends(require_group_admin),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupPendingInviteResponse:
+    """Send a pending group invitation to a registered user by email (owner or co-admin only)."""
+    _require_locked_membership(
+        db,
+        group.id,
+        current_user.id,
+        allowed_roles=("owner", "co_admin"),
+        forbidden_detail="Only the group owner or co-admin can send invitations",
+    )
+    normalized_email = payload.email.strip().lower()
+    target_user = db.scalar(select(User).where(User.email == normalized_email))
+    if target_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No registered user found with that email",
+        )
+
+    existing_membership = db.scalar(
+        select(GroupMember).where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == target_user.id,
+        )
+    )
+    if existing_membership is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="User is already a member of this group",
+        )
+
+    existing_pending = db.scalar(
+        select(GroupInvite).where(
+            GroupInvite.group_id == group.id,
+            GroupInvite.invitee_id == target_user.id,
+            GroupInvite.status == "pending",
+        )
+    )
+    if existing_pending is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This user already has a pending invite to this group",
+        )
+
+    existing_join_req = db.scalar(
+        select(GroupJoinRequest).where(
+            GroupJoinRequest.group_id == group.id,
+            GroupJoinRequest.requester_id == target_user.id,
+            GroupJoinRequest.status == "pending",
+        )
+    )
+    if existing_join_req is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This user already sent a join request—approve it in Join Requests",
+        )
+
+    invite = GroupInvite(
+        group_id=group.id,
+        invited_by=current_user.id,
+        invitee_id=target_user.id,
+        status="pending",
+        message=payload.message,
+    )
+    db.add(invite)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This user already has a pending invite to this group",
+        ) from exc
+    db.refresh(invite)
+
+    return GroupPendingInviteResponse(
+        id=invite.id,
+        group_id=invite.group_id,
+        invitee_id=target_user.id,
+        invitee_name=target_user.name,
+        invitee_email=target_user.email,
+        invited_by=current_user.id,
+        invited_by_name=current_user.name,
+        message=invite.message,
+        status=invite.status,
+        created_at=invite.created_at,
+    )
+
+
+@router.get("/{group_id}/invites", response_model=list[GroupPendingInviteResponse])
+def list_group_pending_invites(
+    group: Group = Depends(require_group_admin),
+    db: Session = Depends(get_db),
+) -> list[GroupPendingInviteResponse]:
+    """List pending invitations for the group (owner or co-admin only)."""
+    return fetch_pending_group_invites(db, group.id)
+
+
+@router.delete("/{group_id}/invites/{invite_id}", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_group_invite(
+    invite_id: uuid.UUID,
+    group: Group = Depends(require_group_admin),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Cancel a pending invitation before it is accepted (owner or co-admin only)."""
+    _require_locked_membership(
+        db,
+        group.id,
+        current_user.id,
+        allowed_roles=("owner", "co_admin"),
+        forbidden_detail="Only the group owner or co-admin can cancel invitations",
+    )
+    invite = db.scalar(
+        select(GroupInvite)
+        .where(
+            GroupInvite.id == invite_id,
+            GroupInvite.group_id == group.id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if invite is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite not found")
+    if invite.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Cannot cancel an invite that is already {invite.status}",
+        )
+
+    invite.status = "cancelled"
+    invite.responded_at = utcnow()
+    db.add(invite)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{group_id}/join-requests", response_model=list[GroupJoinRequestResponse])
+def list_group_join_requests(
+    group: Group = Depends(require_group_admin),
+    db: Session = Depends(get_db),
+) -> list[GroupJoinRequestResponse]:
+    """List pending user-initiated join requests for the group (owner or co-admin only)."""
+    return fetch_pending_join_requests(db, group.id)
+
+
+@router.post("/{group_id}/join-requests/{request_id}/approve", response_model=GroupMemberResponse)
+def approve_group_join_request(
+    request_id: uuid.UUID,
+    group: Group = Depends(require_group_admin),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GroupMemberResponse:
+    """Approve a pending join request and enroll the requester as a member (owner or co-admin)."""
+    _require_locked_membership(
+        db,
+        group.id,
+        current_user.id,
+        allowed_roles=("owner", "co_admin"),
+        forbidden_detail="Only the group owner or co-admin can approve join requests",
+    )
+    join_req = db.scalar(
+        select(GroupJoinRequest)
+        .where(
+            GroupJoinRequest.id == request_id,
+            GroupJoinRequest.group_id == group.id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if join_req is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Join request not found")
+    if join_req.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Join request has already been {join_req.status}",
+        )
+
+    requester = db.get(User, join_req.requester_id)
+    if requester is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Requester not found")
+
+    now = utcnow()
+    join_req.status = "approved"
+    join_req.reviewed_by = current_user.id
+    join_req.responded_at = now
+    db.add(join_req)
+
+    membership = db.scalar(
+        select(GroupMember).where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == requester.id,
+        )
+    )
+    if membership is None:
+        membership = GroupMember(
+            group_id=group.id,
+            user_id=requester.id,
+            role="member",
+            last_activity_seen_at=now,
+        )
+        db.add(membership)
+        record_group_activity(
+            db,
+            group_id=group.id,
+            actor_id=requester.id,
+            event_type="member_joined",
+            message=f"{requester.name} joined the group (approved by {current_user.name})",
+        )
+
+    db.commit()
+    db.refresh(membership)
+
+    return GroupMemberResponse(
+        user_id=requester.id,
+        name=requester.name,
+        email=requester.email,
+        upi_id=requester.upi_id,
+        role=membership.role,  # type: ignore[arg-type]
+        joined_at=membership.joined_at,
+    )
+
+
+@router.post("/{group_id}/join-requests/{request_id}/reject")
+def reject_group_join_request(
+    request_id: uuid.UUID,
+    group: Group = Depends(require_group_admin),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Reject a pending join request (owner or co-admin only)."""
+    _require_locked_membership(
+        db,
+        group.id,
+        current_user.id,
+        allowed_roles=("owner", "co_admin"),
+        forbidden_detail="Only the group owner or co-admin can reject join requests",
+    )
+    join_req = db.scalar(
+        select(GroupJoinRequest)
+        .where(
+            GroupJoinRequest.id == request_id,
+            GroupJoinRequest.group_id == group.id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if join_req is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Join request not found")
+    if join_req.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Join request has already been {join_req.status}",
+        )
+
+    join_req.status = "rejected"
+    join_req.reviewed_by = current_user.id
+    join_req.responded_at = utcnow()
+    db.add(join_req)
+    db.commit()
+    return {"status": "rejected"}
+
+
+@router.get("/{group_id}/activities", response_model=list[GroupActivityResponse])
+def list_group_activities(
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    group: Group = Depends(require_group_member),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[GroupActivityResponse]:
+    """List chronological join/leave/role activity with per-user unread indicators."""
+    membership = db.scalar(
+        select(GroupMember).where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == current_user.id,
+        )
+    )
+    seen_at = (
+        membership.last_activity_seen_at or membership.joined_at
+        if membership
+        else utcnow()
+    )
+    activities = db.scalars(
+        select(GroupActivity)
+        .where(GroupActivity.group_id == group.id)
+        .order_by(GroupActivity.created_at.desc(), GroupActivity.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    return [
+        GroupActivityResponse(
+            id=item.id,
+            group_id=item.group_id,
+            event_type=item.event_type,
+            message=item.message,
+            created_at=item.created_at,
+            is_unread=_is_activity_unread(item, current_user.id, seen_at),
+        )
+        for item in activities
+    ]
+
+
+@router.post("/{group_id}/activities/mark-seen")
+def mark_group_activities_seen(
+    group: Group = Depends(require_group_member),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, int]:
+    """Mark all current group activity entries as seen by the authenticated user."""
+    membership = db.scalar(
+        select(GroupMember).where(
+            GroupMember.group_id == group.id,
+            GroupMember.user_id == current_user.id,
+        )
+    )
+    if membership is not None:
+        membership.last_activity_seen_at = utcnow()
+        db.add(membership)
+        db.commit()
+    return {"unread_count": 0}
